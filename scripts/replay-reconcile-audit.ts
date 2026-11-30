@@ -6,6 +6,7 @@
 //   npx tsx --env-file=.env scripts/replay-reconcile-audit.ts \
 //     --file=.reconcile-audits/2026-11-27_2026-11-30.md \
 //     [--rules=rules.txt] [--skip=<id>,<id>] [--model=claude-opus-5-5] [--runs=2]
+//     [--concurrency=6] [--verbose]
 //
 // Ожидание — итог у людей. Тикеты, где модель была права, а поправили по
 // новым данным или по ошибке («новый поворот», шум), исключай через --skip.
@@ -47,25 +48,36 @@ async function main() {
   // Дубли тикета (тот же id в разных файлах/днях) — один раз.
   const unique = [...new Map(cases.map((c) => [c.id, c])).values()];
 
+  const concurrency = Math.max(1, Number(arg("concurrency", "6")));
+  const lines = new Map<string, string>();
   let correct = 0;
   let falseResolved = 0;
   let total = 0;
-  for (const c of unique) {
-    const answers: string[] = [];
-    for (let i = 0; i < runs; i++) {
-      const result = await reconcileUserText({ kind: "anthropic", model }, c.input);
-      answers.push(result.ok ? result.verdict.status : `ERR`);
-      total++;
-      const solved = result.ok && result.verdict.status === "RESOLVED";
-      if (solved === (c.human === "RESOLVED")) correct++;
-      if (solved && c.human !== "RESOLVED") falseResolved++;
-      if (result.ok && i === 0) {
-        console.log(`${c.human.padEnd(11)} был ${c.ai.padEnd(11)} → ${answers[0].padEnd(11)} ${c.title}`);
-        console.log(`             ${result.verdict.reason.slice(0, 160)}`);
+  let next = 0;
+  async function worker() {
+    while (next < unique.length) {
+      const c = unique[next++];
+      const answers: string[] = [];
+      let reason = "";
+      for (let i = 0; i < runs; i++) {
+        const result = await reconcileUserText({ kind: "anthropic", model }, c.input);
+        answers.push(result.ok ? result.verdict.status : "ERR");
+        if (result.ok && !reason) reason = result.verdict.reason;
+        total++;
+        const solved = result.ok && result.verdict.status === "RESOLVED";
+        if (solved === (c.human === "RESOLVED")) correct++;
+        if (solved && c.human !== "RESOLVED") falseResolved++;
       }
+      const mark = answers.every((a) => (a === "RESOLVED") === (c.human === "RESOLVED")) ? "  " : "✗ ";
+      lines.set(
+        c.id,
+        `${mark}${c.human.padEnd(11)} был ${c.ai.padEnd(11)} → ${answers.join(",").padEnd(11)} ${c.title}\n` +
+          (mark.trim() || process.argv.includes("--verbose") ? `             ${reason.slice(0, 200)}\n` : "")
+      );
     }
-    if (runs > 1) console.log(`             все прогоны: ${answers.join(", ")}`);
   }
+  await Promise.all(Array.from({ length: concurrency }, worker));
+  for (const c of unique) process.stdout.write(lines.get(c.id) ?? "");
   console.log(`\nВерно (решено/не решено): ${correct}/${total}. Ложных «Решено»: ${falseResolved}.`);
   await prisma.$disconnect();
 }

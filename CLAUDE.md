@@ -351,9 +351,12 @@ npm run audit:reconcile -- --days=7
 2. Сгруппируй ошибки по причине; ложные «Решено» — первыми.
 3. Проверенные тикеты допиши в `scripts/eval-reconcile-gold.json`
    (`RESOLVED` / `OPEN` / `NOISE`) — эталон растёт из живых ошибок.
-4. Правку правил — только общую, не под один тикет; прогони
-   `npm run eval:reconcile` на `--set=dev`, затем `--set=test` (README →
-   «Как улучшать промпт») и сравни с текущими цифрами. Два прогона.
+4. Правку правил — только общую, не под один тикет. Проверка:
+   `npm run audit:reconcile -- --days=7 --all` и
+   `npx tsx --env-file=.env scripts/replay-reconcile-audit.ts --file=… --skip=<не про правила> --rules=<вариант> --runs=2`
+   (`RECONCILE_EFFORT=high`, как в проде), затем регрессия
+   `npm run eval:reconcile` на `--set=dev` и `--set=test` с `--gold`
+   (README → «Как улучшать промпт»). Ложные «Решено» не должны вырасти.
 5. Итог допиши в `docs/reconcile-lessons.md`: дата, ситуация **обобщённо**
    (без имён, почт, телефонов — репозиторий публичный), причина, что
    поменял, как сдвинулся eval. Пользователю — тот же итог коротко.

@@ -82,7 +82,7 @@ function providerLabel(provider: ReconcileProvider): string {
 // часто по нему уже ответили в чате, просто карточку не тронули.
 // Сколько дней назад ещё смотрим на незакрытые тикеты, по которым в
 // разбираемый день была переписка.
-const CARRY_OVER_DAYS = 7;
+export const CARRY_OVER_DAYS = 7;
 
 // Шаг не живёт дольше maxDuration маршрута (300 с): метка claimedAt старше
 // этого — шаг умер, тикет снова свободен.
@@ -169,6 +169,27 @@ export async function startRun(reportDate: string, startedBy: string, options: R
       startedBy,
       instructions,
       scope,
+      model: providerLabel(reconcileProvider()),
+      finishedAt: issues.length === 0 ? new Date() : null,
+      verdicts: {
+        create: issues.map((issue) => ({ issueId: issue.id, statusBefore: issue.status, issueUpdatedAt: issue.updatedAt })),
+      },
+    },
+  });
+}
+
+// Повторная проверка (23:00 и утром, см. lib/autoReconcile.ts): запуск только
+// по выбранным тикетам, а не по всему дню.
+export async function startRunForIssues(reportDate: string, startedBy: string, issueIds: string[]) {
+  const issues = await prisma.issue.findMany({
+    where: { id: { in: issueIds }, status: { not: "RESOLVED" } },
+    select: { id: true, status: true, updatedAt: true },
+    orderBy: { createdAt: "asc" },
+  });
+  return prisma.reconcileRun.create({
+    data: {
+      reportDate,
+      startedBy,
       model: providerLabel(reconcileProvider()),
       finishedAt: issues.length === 0 ? new Date() : null,
       verdicts: {
