@@ -56,7 +56,11 @@ export type AuditEvent = { from: string | null; to: string; actor: string; sourc
 // кнопкой в Telegram (source "app": канбан, карточка, разбор по одному) или
 // реплика/реакция в рабочем чате (source "chat" — новая информация из чата,
 // а не исправление ИИ).
-export type AuditEventRole = "apply" | "manual" | "chat";
+// "later_apply" — применение решения ДРУГОГО разбора (обычно вечерний
+// авто-разбор следующего дня, который подхватил вчерашний тикет): это снова
+// решение ИИ, а не правка человека. У него source "chat" и автор — тот, кто
+// ответил в чате, поэтому без этой проверки оно выглядело бы как реплика.
+export type AuditEventRole = "apply" | "later_apply" | "manual" | "chat";
 export type AuditTrailEvent = AuditEvent & { role: AuditEventRole; afterReport: boolean };
 
 export type AuditInput = {
@@ -69,6 +73,8 @@ export type AuditInput = {
   issueNote: string | null;
   // События тикета, отсортированные по времени.
   events: AuditEvent[];
+  // Когда применялись решения других разборов этого тикета.
+  otherApplies?: Date[];
   // Когда ушёл репорт за этот день (null — ещё не ушёл). Правки после него
   // тоже считаются — дежурный часто применяет всё разом, а поправляет в
   // канбане позже, — но в цепочке помечены.
@@ -116,13 +122,24 @@ export function classifyVerdict(input: AuditInput): AuditClassification {
       inWindow.find((e) => e.at.getTime() >= appliedMs - 2_000 && e.at.getTime() <= appliedMs + APPLY_WINDOW_MS) ??
       null;
   }
+  const nearOtherApply = (e: AuditEvent) =>
+    (input.otherApplies ?? []).some(
+      (t) => e.at.getTime() >= t.getTime() - 2_000 && e.at.getTime() <= t.getTime() + APPLY_WINDOW_MS
+    );
   const trail: AuditTrailEvent[] = inWindow.map((e) => ({
     ...e,
-    role: e === applyEvent ? "apply" : e.source === "app" ? "manual" : "chat",
+    role:
+      e === applyEvent
+        ? "apply"
+        : e.source !== "app" && nearOtherApply(e)
+          ? "later_apply"
+          : e.source === "app"
+            ? "manual"
+            : "chat",
     afterReport: e.at.getTime() > sentMs,
   }));
   const appliedStatus = input.appliedAt ? (applyEvent?.to ?? input.proposed) : null;
-  const humanEvents = trail.filter((e) => e.role !== "apply");
+  const humanEvents = trail.filter((e) => e.role === "manual" || e.role === "chat");
   const lastHuman = humanEvents.length ? humanEvents[humanEvents.length - 1] : null;
 
   const decided = input.state === "done" && !!input.proposed && input.proposed !== "UNCLEAR";
@@ -263,6 +280,14 @@ export async function buildReconcileAudit(
     prisma.reportSendLog.findMany({ where: { reportDate: { in: dates } } }),
   ]);
   const sentAt = new Map(sendLogs.map((log) => [log.reportDate, log.sentAt]));
+  // Применения всех разборов этих тикетов, включая разборы других дней.
+  const issueIds = [...new Set(runs.flatMap((r) => r.verdicts.map((v) => v.issueId)))];
+  const applies = issueIds.length
+    ? await prisma.reconcileVerdict.findMany({
+        where: { issueId: { in: issueIds }, appliedAt: { not: null } },
+        select: { id: true, issueId: true, appliedAt: true },
+      })
+    : [];
 
   // Тикет мог разбираться несколькими запусками (кнопка, cron, уточнение в
   // чате окна). Берём применённое решение — именно оно попало в статус, — а
@@ -288,6 +313,9 @@ export async function buildReconcileAudit(
       appliedAt: verdict.appliedAt,
       issueNote: verdict.issue.note,
       events: verdict.issue.events,
+      otherApplies: applies
+        .filter((a) => a.issueId === verdict.issueId && a.id !== verdict.id && a.appliedAt)
+        .map((a) => a.appliedAt as Date),
       reportSentAt: sentAt.get(run.reportDate) ?? null,
     }),
     verdictId: verdict.id,
@@ -326,6 +354,7 @@ function oneLine(text: string | null | undefined): string {
 
 const ROLE_LABEL: Record<AuditEventRole, string> = {
   apply: "применение решения ИИ",
+  later_apply: "применение другого разбора ИИ (позже)",
   manual: "человек на сайте/в канбане или кнопкой в Telegram",
   chat: "реплика или реакция в рабочем чате",
 };
@@ -335,7 +364,10 @@ const ROLE_LABEL: Record<AuditEventRole, string> = {
 // платформе или какой кусок сбора переписки дать модели разбора. Поэтому
 // вместе с каждым расхождением — ровно то, что видела модель, и вся цепочка
 // правок после разбора.
-export function auditToMarkdown(audit: ReconcileAudit): string {
+// all — ещё и совпавшие решения (с тем, что видела модель): контрольная
+// выборка для scripts/replay-reconcile-audit.ts, чтобы новая правка правил не
+// сломала то, что ИИ уже решал верно.
+export function auditToMarkdown(audit: ReconcileAudit, { all = false }: { all?: boolean } = {}): string {
   const period = audit.from === audit.to ? audit.to : `${audit.from} … ${audit.to}`;
   const lines: string[] = [
     `# Аудит авто-репорта: ${period}`,
@@ -360,7 +392,8 @@ export function auditToMarkdown(audit: ReconcileAudit): string {
   }
 
   const problems = audit.items.filter((i) => i.kind !== "confirmed" && i.kind !== "untouched");
-  for (const item of problems) {
+  const shown = all ? audit.items.filter((i) => i.kind !== "untouched") : problems;
+  for (const item of shown) {
     lines.push(
       "",
       `## ${AUDIT_KIND_LABEL[item.kind]}${item.falseResolved ? " · ЛОЖНОЕ «РЕШЕНО»" : ""}`,

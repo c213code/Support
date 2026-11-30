@@ -11,6 +11,7 @@ import { AUDIT_MAX_DAYS, auditToMarkdown, buildReconcileAudit } from "@/lib/reco
 //   ?date=YYYY-MM-DD — последний день периода
 //   ?days=N          — сколько дней назад от date (по умолчанию 1, максимум 31)
 //   ?format=md       — markdown вместе с тем, что видела модель
+//   &all=1           — в markdown ещё и совпавшие решения (контрольная выборка)
 function hasAuditToken(request: NextRequest): boolean {
   const token = process.env.RECONCILE_AUDIT_TOKEN?.trim();
   const header = request.headers.get("authorization");
@@ -36,7 +37,7 @@ export async function GET(request: NextRequest) {
   const markdown = params.get("format") === "md";
   const audit = await buildReconcileAudit(date, { days, withInput: markdown });
   if (markdown) {
-    return new NextResponse(auditToMarkdown(audit), {
+    return new NextResponse(auditToMarkdown(audit, { all: params.get("all") === "1" }), {
       headers: { "content-type": "text/markdown; charset=utf-8", "cache-control": "no-store" },
     });
   }

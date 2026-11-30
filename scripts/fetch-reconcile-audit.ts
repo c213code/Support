@@ -3,6 +3,7 @@
 //   npm run audit:reconcile                     # вчера
 //   npm run audit:reconcile -- --days=7         # неделя по вчера
 //   npm run audit:reconcile -- --date=2026-11-28 --days=3
+//   npm run audit:reconcile -- --days=7 --all   # и совпавшие — для replay
 //
 // Нужны в .env: AUDIT_SITE_URL (адрес прода, напр. https://<проект>.vercel.app;
 // не PUBLIC_APP_URL — тот локально переводит кнопку мини-аппа на прод) и
@@ -25,7 +26,8 @@ async function main() {
   }
   const date = arg("date", shiftDateString(todayDateString(), -1));
   const days = Number(arg("days", "1"));
-  const res = await fetch(`${base}/api/reconcile/audit?date=${date}&days=${days}&format=md`, {
+  const all = process.argv.includes("--all");
+  const res = await fetch(`${base}/api/reconcile/audit?date=${date}&days=${days}&format=md${all ? "&all=1" : ""}`, {
     headers: { authorization: `Bearer ${token}` },
     redirect: "manual",
   });
@@ -36,7 +38,7 @@ async function main() {
   const text = await res.text();
   const from = shiftDateString(date, -(days - 1));
   mkdirSync(".reconcile-audits", { recursive: true });
-  const file = `.reconcile-audits/${from}_${date}.md`;
+  const file = `.reconcile-audits/${from}_${date}${all ? "_all" : ""}.md`;
   writeFileSync(file, text);
   // Сводка — первые строки после заголовка и пояснения.
   const summary = text.split("\n").filter((l) => l && !l.startsWith(">") && !l.startsWith("## ")).slice(0, 14);

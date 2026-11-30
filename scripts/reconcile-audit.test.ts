@@ -96,6 +96,18 @@ test("a status moved by an agent's chat reply is marked as chat, not a manual fi
   assert.equal(r.humanEvent?.role, "chat");
 });
 
+test("next day's auto-apply of another run is the AI again, not a human fix", () => {
+  const nextRun = at(24 * 60);
+  const r = classifyVerdict({
+    ...base,
+    proposed: "IN_PROGRESS",
+    otherApplies: [nextRun],
+    events: [ev("RESOLVED", 24 * 60, "Ораз", "IN_PROGRESS", "chat")],
+  });
+  assert.equal(r.kind, "untouched");
+  assert.equal(r.trail[0].role, "later_apply");
+});
+
 test("events before the run are ignored", () => {
   assert.equal(classifyVerdict({ ...base, events: [ev("IN_PROGRESS", -30)] }).kind, "untouched");
 });

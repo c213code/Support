@@ -446,6 +446,26 @@ async function askAnthropic(model: string, userText: string, glossary: string, r
 // Суждение по одному тикету. thread — уже замаскированная переписка по нему:
 // реплики агентов и ответы куратора (collectResolutionContext); без реплик
 // агентов судить не о чем, и такой тикет вызывающий код сразу пропускает.
+// Разбор по уже собранному тексту (то, что видела модель, — buildUserText).
+// Отдельно — чтобы прогонять сохранённые ReconcileVerdict.input из аудита
+// (scripts/replay-reconcile-audit.ts) на текущих или новых правилах.
+export async function reconcileUserText(
+  provider: ReconcileProvider,
+  userText: string,
+  rules?: string
+): Promise<ReconcileResult> {
+  // Словарь компании — только термины, встретившиеся в этом тексте (правило
+  // из CLAUDE.md: весь словарь в каждый запрос не влезает в лимиты).
+  const glossary = await buildAiContext(userText);
+  return provider.kind === "gemini"
+    ? askGemini(provider.model, userText, glossary, rules)
+    : provider.kind === "openrouter"
+      ? askOpenRouter(provider.model, userText, glossary, rules)
+      : provider.kind === "anthropic"
+        ? askAnthropic(provider.model, userText, glossary, rules)
+        : askGroq(userText, glossary, rules);
+}
+
 export async function reconcileIssue(
   provider: ReconcileProvider,
   description: string,
@@ -455,17 +475,7 @@ export async function reconcileIssue(
   instructions: string[] = []
 ): Promise<ReconcileResult> {
   const userText = buildUserText(description, thread, siblings, general, instructions);
-  // Словарь компании — только термины, встретившиеся в этом тексте (правило
-  // из CLAUDE.md: весь словарь в каждый запрос не влезает в лимиты).
-  const glossary = await buildAiContext(userText);
-  const rules = instructions.length ? RECONCILE_CHAT_RULES : undefined;
-  const result = await (provider.kind === "gemini"
-    ? askGemini(provider.model, userText, glossary, rules)
-    : provider.kind === "openrouter"
-      ? askOpenRouter(provider.model, userText, glossary, rules)
-      : provider.kind === "anthropic"
-        ? askAnthropic(provider.model, userText, glossary, rules)
-        : askGroq(userText, glossary, rules));
+  const result = await reconcileUserText(provider, userText, instructions.length ? RECONCILE_CHAT_RULES : undefined);
   if (instructions.length && result.ok && result.verdict.status !== "UNCLEAR" &&
       !hasInstructionEvidence(result.verdict.evidence, instructions.map(maskSensitiveForAi))) {
     result.verdict = { status: "UNCLEAR", note: "", evidence: "",
