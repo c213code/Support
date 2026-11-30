@@ -4,8 +4,9 @@
 //   npm run audit:reconcile -- --days=7         # неделя по вчера
 //   npm run audit:reconcile -- --date=2026-11-28 --days=3
 //
-// Нужны в .env: PUBLIC_APP_URL (адрес сайта) и RECONCILE_AUDIT_TOKEN (тот же,
-// что в Vercel). Пишет .reconcile-audits/<from>_<to>.md — папка в .gitignore:
+// Нужны в .env: AUDIT_SITE_URL (адрес прода, напр. https://<проект>.vercel.app;
+// не PUBLIC_APP_URL — тот локально переводит кнопку мини-аппа на прод) и
+// RECONCILE_AUDIT_TOKEN (тот же, что в Vercel). Пишет .reconcile-audits/<from>_<to>.md — папка в .gitignore:
 // там живая переписка, а репозиторий публичный. Только чтение.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { shiftDateString, todayDateString } from "@/lib/date";
@@ -16,10 +17,10 @@ function arg(name: string, fallback: string): string {
 }
 
 async function main() {
-  const base = (arg("url", process.env.PUBLIC_APP_URL ?? "")).replace(/\/+$/, "");
+  const base = (arg("url", process.env.AUDIT_SITE_URL || process.env.PUBLIC_APP_URL || "")).replace(/\/+$/, "");
   const token = process.env.RECONCILE_AUDIT_TOKEN?.trim();
   if (!base || !token) {
-    console.error("Нужны PUBLIC_APP_URL и RECONCILE_AUDIT_TOKEN в .env (токен — тот же, что в Vercel).");
+    console.error("Нужны AUDIT_SITE_URL (адрес прода) и RECONCILE_AUDIT_TOKEN в .env (токен — тот же, что в Vercel).");
     process.exit(1);
   }
   const date = arg("date", shiftDateString(todayDateString(), -1));

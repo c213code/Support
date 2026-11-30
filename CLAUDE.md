@@ -331,8 +331,8 @@ npm run audit:reconcile -- --days=7
 ```
 
 Файл — `.reconcile-audits/<from>_<to>.md` (вне git: там живая переписка).
-Нет токена → попроси пользователя задать `RECONCILE_AUDIT_TOKEN` в Vercel и
-в `.env` (README → «Аудит: что люди поправили после ИИ»). Порядок:
+Нет токена или адреса → попроси пользователя задать `RECONCILE_AUDIT_TOKEN`
+в Vercel и в `.env`, а в `.env` ещё `AUDIT_SITE_URL` (README → «Аудит: что люди поправили после ИИ»). Порядок:
 
 0. Сначала прочитай `docs/reconcile-lessons.md` — что уже выяснено, чтобы
    не чинить одно и то же дважды.
