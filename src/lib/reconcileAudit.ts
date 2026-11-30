@@ -1,8 +1,5 @@
 import { prisma } from "@/lib/prisma";
 import { shiftDateString } from "@/lib/date";
-import { AUDIT_KIND_LABEL, AUDIT_KIND_ORDER, type AuditKind } from "@/lib/reconcileAuditKinds";
-
-export { AUDIT_KIND_LABEL, AUDIT_KIND_ORDER, type AuditKind };
 
 // Аудит «Авто-репорта»: что ИИ предложил по тикету и что с этим потом сделали
 // люди. Разбор применяется сам (cron 21:30), а до отправки репорта (10:30)
@@ -14,9 +11,53 @@ export { AUDIT_KIND_LABEL, AUDIT_KIND_ORDER, type AuditKind };
 // Модель здесь не вызывается — только база: ReconcileVerdict (что предложил
 // ИИ), IssueEvent (кто и когда двигал статус после), Issue (итог и заметка).
 
+export type AuditKind =
+  // ИИ применил, человек потом поставил другой статус.
+  | "overridden"
+  // При применении человек сам выбрал другой статус («Поставить: …»).
+  | "chosen_other"
+  // ИИ предложил, не применили, человек поставил другое.
+  | "rejected"
+  // ИИ не решил («Непонятно», пропуск, ошибка), а человек поставил статус.
+  | "missed"
+  // Статус оставили, но заметку ИИ переписали.
+  | "note_edited"
+  // Человек согласился: применил как есть или сам поставил то же.
+  | "confirmed"
+  // Никто ничего не трогал — сигнала нет.
+  | "untouched";
+
+export const AUDIT_KIND_LABEL: Record<AuditKind, string> = {
+  overridden: "Применили, потом исправили",
+  chosen_other: "При применении выбрали другой статус",
+  rejected: "Не применили, поставили другое",
+  missed: "ИИ не решил, человек решил",
+  note_edited: "Переписали заметку",
+  confirmed: "Совпало",
+  untouched: "Не трогали",
+};
+
+// Порядок в отчёте: сначала то, что ушло бы боссам неверно.
+export const AUDIT_KIND_ORDER: AuditKind[] = [
+  "overridden",
+  "chosen_other",
+  "rejected",
+  "missed",
+  "note_edited",
+  "confirmed",
+  "untouched",
+];
+
 const ERROR_KINDS = new Set<AuditKind>(["overridden", "chosen_other", "rejected", "missed"]);
 
 export type AuditEvent = { from: string | null; to: string; actor: string; source: string; at: Date };
+
+// Откуда смена статуса: само «Применить» (ИИ), правка человека на сайте или
+// кнопкой в Telegram (source "app": канбан, карточка, разбор по одному) или
+// реплика/реакция в рабочем чате (source "chat" — новая информация из чата,
+// а не исправление ИИ).
+export type AuditEventRole = "apply" | "manual" | "chat";
+export type AuditTrailEvent = AuditEvent & { role: AuditEventRole; afterReport: boolean };
 
 export type AuditInput = {
   verdictCreatedAt: Date;
@@ -28,19 +69,22 @@ export type AuditInput = {
   issueNote: string | null;
   // События тикета, отсортированные по времени.
   events: AuditEvent[];
-  // После этого момента правки уже не попали в репорт (он отправлен) — это
-  // скорее новый поворот, чем исправление ИИ. null — репорт ещё не ушёл.
-  cutoff: Date | null;
+  // Когда ушёл репорт за этот день (null — ещё не ушёл). Правки после него
+  // тоже считаются — дежурный часто применяет всё разом, а поправляет в
+  // канбане позже, — но в цепочке помечены.
+  reportSentAt: Date | null;
 };
 
 export type AuditClassification = {
   kind: AuditKind;
   // Статус, который поставили при применении (может отличаться от proposed).
   appliedStatus: string | null;
-  // Итог человека к моменту отправки репорта.
+  // Последний статус от людей в пределах окна аудита.
   humanStatus: string | null;
-  humanEvent: AuditEvent | null;
-  // Правки уже после отправки репорта (в классификации не участвуют).
+  humanEvent: AuditTrailEvent | null;
+  // Всё, что было с тикетом после разбора, по порядку.
+  trail: AuditTrailEvent[];
+  // Смены уже за окном аудита (в классификации не участвуют).
   lateEvents: AuditEvent[];
   // Самая дорогая ошибка: ИИ сказал «Решено», человек — нет.
   falseResolved: boolean;
@@ -53,23 +97,32 @@ export type AuditClassification = {
 // чате, то есть живое имя, поэтому применение отличаем по времени, а не по
 // автору.
 const APPLY_WINDOW_MS = 60_000;
+// Сколько после разбора смена статуса ещё считается ответом на решение ИИ,
+// а не новым поворотом: вечер, утро до репорта и следующий рабочий день.
+export const AUDIT_HORIZON_MS = 48 * 60 * 60 * 1000;
 
 export function classifyVerdict(input: AuditInput): AuditClassification {
   const startMs = input.verdictCreatedAt.getTime();
-  const cutoffMs = input.cutoff?.getTime() ?? Infinity;
+  const horizonMs = startMs + AUDIT_HORIZON_MS;
+  const sentMs = input.reportSentAt?.getTime() ?? Infinity;
   const after = input.events.filter((e) => e.at.getTime() >= startMs);
-  const inTime = after.filter((e) => e.at.getTime() <= cutoffMs);
-  const lateEvents = after.filter((e) => e.at.getTime() > cutoffMs);
+  const lateEvents = after.filter((e) => e.at.getTime() > horizonMs);
+  const inWindow = after.filter((e) => e.at.getTime() <= horizonMs);
 
   let applyEvent: AuditEvent | null = null;
   if (input.appliedAt) {
     const appliedMs = input.appliedAt.getTime();
     applyEvent =
-      inTime.find((e) => e.at.getTime() >= appliedMs - 2_000 && e.at.getTime() <= appliedMs + APPLY_WINDOW_MS) ??
+      inWindow.find((e) => e.at.getTime() >= appliedMs - 2_000 && e.at.getTime() <= appliedMs + APPLY_WINDOW_MS) ??
       null;
   }
+  const trail: AuditTrailEvent[] = inWindow.map((e) => ({
+    ...e,
+    role: e === applyEvent ? "apply" : e.source === "app" ? "manual" : "chat",
+    afterReport: e.at.getTime() > sentMs,
+  }));
   const appliedStatus = input.appliedAt ? (applyEvent?.to ?? input.proposed) : null;
-  const humanEvents = inTime.filter((e) => e !== applyEvent);
+  const humanEvents = trail.filter((e) => e.role !== "apply");
   const lastHuman = humanEvents.length ? humanEvents[humanEvents.length - 1] : null;
 
   const decided = input.state === "done" && !!input.proposed && input.proposed !== "UNCLEAR";
@@ -95,6 +148,7 @@ export function classifyVerdict(input: AuditInput): AuditClassification {
     appliedStatus,
     humanStatus,
     humanEvent: lastHuman,
+    trail,
     lateEvents,
     falseResolved: input.proposed === "RESOLVED" && ERROR_KINDS.has(kind) && humanStatus !== "RESOLVED",
     missedResolved: input.proposed !== "RESOLVED" && ERROR_KINDS.has(kind) && humanStatus === "RESOLVED",
@@ -234,7 +288,7 @@ export async function buildReconcileAudit(
       appliedAt: verdict.appliedAt,
       issueNote: verdict.issue.note,
       events: verdict.issue.events,
-      cutoff: sentAt.get(run.reportDate) ?? null,
+      reportSentAt: sentAt.get(run.reportDate) ?? null,
     }),
     verdictId: verdict.id,
     runId: run.id,
@@ -270,12 +324,27 @@ function oneLine(text: string | null | undefined): string {
   return (text ?? "").replace(/\s+/g, " ").trim() || "—";
 }
 
-// Markdown для Claude: вставить в чат Claude Code — по нему видно, где ошибся
-// промпт. С input — ровно то, что видела модель, по каждому расхождению.
+const ROLE_LABEL: Record<AuditEventRole, string> = {
+  apply: "применение решения ИИ",
+  manual: "человек на сайте/в канбане или кнопкой в Telegram",
+  chat: "реплика или реакция в рабочем чате",
+};
+
+// Markdown для ИИ-разработчика этого сайта (Claude Code в репозитории), а не
+// для дежурного: по нему решают, какое правило промпта, какое знание о
+// платформе или какой кусок сбора переписки дать модели разбора. Поэтому
+// вместе с каждым расхождением — ровно то, что видела модель, и вся цепочка
+// правок после разбора.
 export function auditToMarkdown(audit: ReconcileAudit): string {
   const period = audit.from === audit.to ? audit.to : `${audit.from} … ${audit.to}`;
   const lines: string[] = [
     `# Аудит авто-репорта: ${period}`,
+    "",
+    "> Для ИИ-разработчика. Это правки людей поверх решений модели разбора",
+    "> (`src/lib/reconcilePrompt.ts`). По каждому расхождению определи причину:",
+    "> правило промпта, недостающее знание о платформе/жаргоне, неполная",
+    "> переписка (сбор контекста), шум человека или новый поворот после разбора.",
+    "> Порядок работы — CLAUDE.md → «Аудит авто-репорта».",
     "",
     `Тикетов с решением ИИ: ${audit.items.length}. ` +
       (audit.agreement === null
@@ -303,19 +372,20 @@ export function auditToMarkdown(audit: ReconcileAudit): string {
       `- Было до разбора: ${item.statusBefore}`,
       `- ИИ: ${item.state === "done" ? item.proposed : item.state}${item.aiNote ? ` · заметка «${oneLine(item.aiNote)}»` : ""}`,
       `- Почему ИИ: ${oneLine(item.reason ?? item.error)}`,
-      `- Цитата ИИ: ${oneLine(item.evidence)}`
+      `- Цитата ИИ: ${oneLine(item.evidence)}`,
+      `- Итог у людей: ${item.humanStatus ?? item.issueStatus} · заметка сейчас «${oneLine(item.issueNote)}»`
     );
-    if (item.appliedStatus) lines.push(`- Применено: ${item.appliedStatus} · ${item.appliedBy ?? "—"}`);
-    if (item.humanEvent) {
-      const e = item.humanEvent;
-      lines.push(
-        `- Человек: ${e.from ?? "—"} → ${e.to} · ${e.actor} · ${e.source === "chat" ? "репликой в чате" : "на сайте"} · ${fmt(e.at)}`
-      );
+    if (item.trail.length) {
+      lines.push("- Что было после разбора:");
+      for (const e of item.trail) {
+        lines.push(
+          `  - ${fmt(e.at)} ${e.from ?? "—"} → ${e.to} · ${e.actor} · ${ROLE_LABEL[e.role]}${e.afterReport ? " · после отправки репорта" : ""}`
+        );
+      }
     }
-    lines.push(`- Итог сейчас: ${item.issueStatus} · заметка «${oneLine(item.issueNote)}»`);
     if (item.lateEvents.length) {
       lines.push(
-        `- После отправки репорта: ${item.lateEvents.map((e) => `${e.to} (${e.actor}, ${fmt(e.at)})`).join(", ")}`
+        `- Позже 48 ч (не считается): ${item.lateEvents.map((e) => `${e.to} (${e.actor}, ${fmt(e.at)})`).join(", ")}`
       );
     }
     if (item.input) {

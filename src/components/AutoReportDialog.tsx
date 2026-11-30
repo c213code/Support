@@ -1,7 +1,6 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AutoReportAudit } from "@/components/AutoReportAudit";
 import { AutoReportChat } from "@/components/AutoReportChat";
 import type { ReconcileChatOptions } from "@/lib/reconcileChat";
 import { Modal } from "@/components/Modal";
@@ -661,8 +660,6 @@ export function AutoReportDialog({
               </ul>
             </div>
           )}
-
-          {runs && runs.length > 0 && <AutoReportAudit key={date} date={date} />}
         </div>
 
         <div className="flex flex-wrap items-center justify-end gap-2 border-t border-slate-100 px-5 py-3">

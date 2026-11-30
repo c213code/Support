@@ -15,7 +15,7 @@ const base = {
   appliedAt: null as Date | null,
   issueNote: null as string | null,
   events: [] as AuditEvent[],
-  cutoff: null as Date | null,
+  reportSentAt: null as Date | null,
 };
 
 test("applied and later changed by a human is overridden and a false RESOLVED", () => {
@@ -70,10 +70,30 @@ test("not applied, human set something else is rejected; same thing is confirmed
   assert.equal(classifyVerdict({ ...base, events: [ev("RESOLVED", 30)] }).kind, "confirmed");
 });
 
-test("changes after the report was sent do not count, but are listed", () => {
-  const r = classifyVerdict({ ...base, proposed: "IN_PROGRESS", cutoff: at(60), events: [ev("RESOLVED", 900)] });
+test("apply, then fix it on the kanban next morning (after the report went out) is overridden", () => {
+  const r = classifyVerdict({
+    ...base,
+    appliedAt: at(1),
+    issueNote: "Ерош: оқушы почтасын күтеміз",
+    reportSentAt: at(13 * 60),
+    events: [ev("RESOLVED", 1, "Алпа", "SENT", "chat"), ev("PENDING", 14 * 60, "Ерош", "RESOLVED", "app")],
+  });
+  assert.equal(r.kind, "overridden");
+  assert.equal(r.humanStatus, "PENDING");
+  assert.equal(r.falseResolved, true);
+  assert.deepEqual(r.trail.map((e) => [e.role, e.afterReport]), [["apply", false], ["manual", true]]);
+});
+
+test("changes later than 48h after the run do not count, but are listed", () => {
+  const r = classifyVerdict({ ...base, proposed: "IN_PROGRESS", events: [ev("RESOLVED", 49 * 60)] });
   assert.equal(r.kind, "untouched");
   assert.equal(r.lateEvents.length, 1);
+});
+
+test("a status moved by an agent's chat reply is marked as chat, not a manual fix", () => {
+  const r = classifyVerdict({ ...base, proposed: "IN_PROGRESS", events: [ev("RESOLVED", 30, "Алпа", "SENT", "chat")] });
+  assert.equal(r.kind, "rejected");
+  assert.equal(r.humanEvent?.role, "chat");
 });
 
 test("events before the run are ignored", () => {

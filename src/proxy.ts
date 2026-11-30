@@ -31,6 +31,8 @@ export const config = {
     // Telegram (initData, см. src/lib/miniapp.ts) в самом маршруте. Ровно
     // эти пути, а не всё, что начинается с этих букв: иначе будущий
     // /miniapp-admin молча оказался бы без входа.
-    "/((?!login|api/auth/login|api/telegram/webhook|api/cron|miniapp$|miniapp/|api/miniapp/|_next/static|_next/image|favicon.ico).*)",
+    // api/reconcile/audit — аудит авто-репорта для ИИ-разработчика: пускает
+    // и по сессии, и по Bearer RECONCILE_AUDIT_TOKEN, проверяет сам.
+    "/((?!login|api/auth/login|api/telegram/webhook|api/cron|api/reconcile/audit$|miniapp$|miniapp/|api/miniapp/|_next/static|_next/image|favicon.ico).*)",
   ],
 };
