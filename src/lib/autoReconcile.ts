@@ -8,6 +8,7 @@ import {
   startRunForIssues,
   stepRun,
 } from "@/lib/reconcileRun";
+import { autoMergeDay, type AutoMergeResult } from "@/lib/autoMerge";
 
 // Вечерний авто-разбор: в 21:30 по Алматы (cron /api/cron/auto-reconcile)
 // тот же разбор дня, что кнопка «Разобрать день» в окне «Авто-репорт», и
@@ -54,7 +55,20 @@ export type AutoReconcileResult = {
   skippedRun?: string;
   // Сколько тикетов взяла повторная проверка.
   candidates?: number;
+  // Что слил авто-поиск дублей перед разбором (lib/autoMerge.ts).
+  merge?: AutoMergeResult;
 };
+
+// Слить дубли дня перед разбором — тогда статус ставится уже по общей
+// переписке. Сбой слияния разбор не останавливает: дубли останутся как были.
+async function mergeBeforeRun(reportDate: string, actor: string, ask: boolean): Promise<AutoMergeResult> {
+  try {
+    return await autoMergeDay(reportDate, actor, { ask });
+  } catch (error) {
+    console.error("[autoReconcile] auto-merge failed", error instanceof Error ? error.name : "unknown");
+    return { merged: 0, groups: 0, asked: 0, skipped: "ошибка слияния" };
+  }
+}
 
 // Шаг длится как самый долгий тикет (до ~2 мин с повтором к запасной
 // модели), поэтому новый шаг начинаем, только если до deadline больше
@@ -99,8 +113,11 @@ export async function runAutoReconcile(reportDate: string, deadline: number): Pr
       return { runId: null, remaining: 0, applied: 0, skipped: 0, skippedRun: `день уже разбирал ${manual.startedBy}` };
     }
   }
+  // Дубли — до заведения запуска: в него попадут уже слитые тикеты. В 21:30
+  // про сомнительные группы спрашиваем дежурного в Telegram.
+  const merge = existing ? undefined : await mergeBeforeRun(reportDate, AUTO_RECONCILE_ACTOR, true);
   const run = existing ?? (await startRun(reportDate, AUTO_RECONCILE_ACTOR));
-  return { runId: run.id, ...(await finishAndApply(run.id, AUTO_RECONCILE_ACTOR, deadline)) };
+  return { runId: run.id, merge, ...(await finishAndApply(run.id, AUTO_RECONCILE_ACTOR, deadline)) };
 }
 
 // ── Повторная проверка ──────────────────────────────────────────────────
@@ -195,8 +212,10 @@ export async function runRecheck(reportDate: string, pass: RecheckPass, deadline
   });
   if (existing) return { runId: existing.id, ...(await finishAndApply(existing.id, actor, deadline)) };
 
+  // Дубли, пришедшие после 21:30, — сливаем только уверенные, без вопросов.
+  const merge = await mergeBeforeRun(reportDate, actor, false);
   const ids = await recheckCandidates(reportDate);
-  if (!ids.length) return { ...empty, candidates: 0, skippedRun: "нет тикетов с новыми сообщениями" };
+  if (!ids.length) return { ...empty, merge, candidates: 0, skippedRun: "нет тикетов с новыми сообщениями" };
   const run = await startRunForIssues(reportDate, actor, ids);
-  return { runId: run.id, candidates: ids.length, ...(await finishAndApply(run.id, actor, deadline)) };
+  return { runId: run.id, merge, candidates: ids.length, ...(await finishAndApply(run.id, actor, deadline)) };
 }

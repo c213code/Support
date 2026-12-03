@@ -274,6 +274,31 @@ model ReconcileVerdict {
   @@index([issueId])
 }
 
+// Слияние дублей, которое авто-репорт сделал сам (src/lib/autoMerge.ts):
+// несколько тикетов про одну проблему — повтор того же обращения или общий
+// сбой, о котором пишут разные кураторы, — сливаются в самый ранний.
+// Источник после слияния удалён, поэтому его описание, группа и статус
+// лежат здесь копией: по журналу видно, что ИИ слил и почему, и
+// еженедельный аудит ловит ошибочные слияния. Удалили цель — запись не нужна.
+model AutoMerge {
+  id                String      @id @default(cuid())
+  reportDate        String
+  targetId          String
+  target            Issue       @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  // Удалённый тикет — просто id, связи уже нет.
+  sourceId          String
+  sourceGroup       String
+  sourceDescription String
+  sourceStatus      IssueStatus
+  reason            String
+  // Кто запустил: «Авто-репорт», «Авто-репорт · 23:00», «Авто-репорт · утро».
+  actor             String
+  createdAt         DateTime    @default(now())
+
+  @@index([reportDate])
+  @@index([targetId])
+}
+
 // Что именно бот написал в рабочую группу по конкретному тикету. Нужна
 // ровно для двух вещей: не отправить одно и то же дважды и суметь потом
 // исправить/удалить неудачный ответ (Telegram позволяет это только по
@@ -544,6 +569,8 @@ model Issue {
   submissions    IssueSubmission[]
   // Что вечерний разбор думал об этом тикете (см. ReconcileRun).
   reconcileVerdicts ReconcileVerdict[]
+  // Дубли, которые авто-репорт сам слил в этот тикет (см. AutoMerge).
+  autoMerges        AutoMerge[]
   featureAgentDraft FeatureAgentDraft?
 
   @@index([reportDate])

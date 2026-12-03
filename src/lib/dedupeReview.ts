@@ -6,11 +6,11 @@ import { DEDUPE_MERGE_PREFIX, DEDUPE_SKIP_PREFIX } from "@/lib/telegramCallbacks
 
 type DupeIssue = { id: string; groupName: string; description: string; position: number };
 
-function buildDedupeCard(group: DupeIssue[], position: number, total: number) {
+function buildDedupeCard(group: DupeIssue[], position: number, total: number, title = "🔗 Похожие") {
   const list = group
     .map((issue, idx) => `${idx + 1}. ${escapeHtml(issue.description)}`)
     .join("\n\n");
-  const text = `🔗 Похожие ${position}/${total}\n\n${escapeHtml(group[0].groupName)}\n\n${list}\n\nОбъединить в один тикет (останется самый ранний, ${group.length - 1} остальных удалятся, ссылки переедут)?`;
+  const text = `${title} ${position}/${total}\n\n${escapeHtml(group[0].groupName)}\n\n${list}\n\nОбъединить в один тикет (останется самый ранний, ${group.length - 1} остальных удалятся, ссылки переедут)?`;
   const keyboard: InlineKeyboard = [
     [
       { text: "✅ Объединить", callback_data: DEDUPE_MERGE_PREFIX },
@@ -72,6 +72,43 @@ export async function startDedupeReview(recipientId: number, reportDate: string)
     update: { reportDate, messageId: sent.message_id, groupsJson, currentIndex: 0 },
     create: { chatId, reportDate, messageId: sent.message_id, groupsJson },
   });
+}
+
+// Та же карточка по группам, которые уже нашёл кто-то другой — авто-репорт
+// (lib/autoMerge.ts) спрашивает так про «скорее дубли», в которых не уверен.
+// Группа — id по порядку, первый — цель слияния (самый ранний). Если
+// дежурный прямо сейчас разбирает дубли, его сессию не перетираем: false.
+export async function startDedupeReviewForGroups(
+  recipientId: number,
+  reportDate: string,
+  groupIds: string[][],
+  title: string
+): Promise<boolean> {
+  const chatId = String(recipientId);
+  // Разбор, брошенный больше 12 часов назад, уже никто не продолжит.
+  const active = await prisma.duplicateReviewSession.findUnique({ where: { chatId } });
+  if (active && active.createdAt.getTime() > Date.now() - 12 * 60 * 60 * 1000) return false;
+  const issues = await prisma.issue.findMany({
+    where: { id: { in: groupIds.flat() } },
+    select: { id: true, groupName: true, description: true, position: true },
+  });
+  const byId = new Map(issues.map((i) => [i.id, i]));
+  const groups = groupIds
+    .map((ids) => ids.map((id) => byId.get(id)).filter((i): i is DupeIssue => i != null))
+    .filter((group) => group.length >= 2);
+  if (groups.length === 0) return false;
+  const card = buildDedupeCard(groups[0], 1, groups.length, title);
+  const sent = await sendTelegramMessage(recipientId, card.text, card.keyboard, undefined, "HTML");
+  if (!sent) return false;
+  const session = {
+    reportDate,
+    messageId: sent.message_id,
+    groupsJson: JSON.stringify(groups.map((g) => g.map((i) => i.id))),
+    currentIndex: 0,
+    createdAt: new Date(),
+  };
+  await prisma.duplicateReviewSession.upsert({ where: { chatId }, update: session, create: { chatId, ...session } });
+  return true;
 }
 
 // Обрабатывает "✅ Объединить"/"⏭ Пропустить" на текущей группе и

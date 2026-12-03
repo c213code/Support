@@ -207,11 +207,23 @@ export type ReconcileAudit = {
   agreement: number | null;
   // «RESOLVED → IN_PROGRESS: 3» — куда чаще всего ошибается модель.
   confusions: { from: string; to: string; count: number }[];
+  // Дубли, которые авто-репорт слил сам (AutoMerge): ошибочное слияние
+  // видно только здесь — источник удалён.
+  merges: AuditMerge[];
+};
+
+export type AuditMerge = {
+  reportDate: string;
+  actor: string;
+  reason: string;
+  target: { id: string; groupName: string; description: string; status: string } | null;
+  source: { id: string; groupName: string; description: string; status: string };
+  createdAt: Date;
 };
 
 export const AUDIT_MAX_DAYS = 31;
 
-export function summarizeAudit(from: string, to: string, items: AuditItem[]): ReconcileAudit {
+export function summarizeAudit(from: string, to: string, items: AuditItem[], merges: AuditMerge[] = []): ReconcileAudit {
   const sorted = [...items].sort(
     (a, b) =>
       AUDIT_KIND_ORDER.indexOf(a.kind) - AUDIT_KIND_ORDER.indexOf(b.kind) || a.reportDate.localeCompare(b.reportDate)
@@ -238,6 +250,7 @@ export function summarizeAudit(from: string, to: string, items: AuditItem[]): Re
     missedResolved: sorted.filter((i) => i.missedResolved).length,
     agreement: signalled ? counts.confirmed / signalled : null,
     confusions: [...confusionMap.values()].sort((a, b) => b.count - a.count),
+    merges,
   };
 }
 
@@ -341,7 +354,21 @@ export async function buildReconcileAudit(
     ...(withInput ? { input: (verdict as { input?: string | null }).input ?? null } : {}),
   }));
 
-  return summarizeAudit(from, to, items);
+  const autoMerges = await prisma.autoMerge.findMany({
+    where: { reportDate: { in: dates } },
+    orderBy: { createdAt: "asc" },
+    include: { target: { select: { id: true, groupName: true, description: true, status: true } } },
+  });
+  const merges: AuditMerge[] = autoMerges.map((m) => ({
+    reportDate: m.reportDate,
+    actor: m.actor,
+    reason: m.reason,
+    target: m.target,
+    source: { id: m.sourceId, groupName: m.sourceGroup, description: m.sourceDescription, status: m.sourceStatus },
+    createdAt: m.createdAt,
+  }));
+
+  return summarizeAudit(from, to, items, merges);
 }
 
 function fmt(date: Date): string {
@@ -426,5 +453,23 @@ export function auditToMarkdown(audit: ReconcileAudit, { all = false }: { all?: 
     }
   }
   if (!problems.length) lines.push("", "Расхождений нет.");
+  if (audit.merges.length) {
+    lines.push(
+      "",
+      `## Слияния дублей ИИ: ${audit.merges.length}`,
+      "",
+      "> Источник удалён и влит в цель. Проверь, правда ли это одна проблема: разные ученики со",
+      "> своей причиной (доступ, почта, оплата) — ошибочное слияние, правило — `AUTO_MERGE_PROMPT`",
+      "> в `src/lib/autoMerge.ts`."
+    );
+    for (const m of audit.merges) {
+      lines.push(
+        "",
+        `- ${m.reportDate} · ${m.actor} · ${oneLine(m.reason)}`,
+        `  - цель: ${m.target ? `\`${m.target.id}\` · ${m.target.groupName} · ${m.target.status} · ${oneLine(m.target.description)}` : "удалена"}`,
+        `  - влит: \`${m.source.id}\` · ${m.source.groupName} · был ${m.source.status} · ${oneLine(m.source.description)}`
+      );
+    }
+  }
   return lines.join("\n");
 }
