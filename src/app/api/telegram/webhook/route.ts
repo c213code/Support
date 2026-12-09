@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { requestParentAccessApproval } from "@/lib/parentAccessBot";
-import { requestUntResetApproval } from "@/lib/untResetBot";
+import { scheduleUntResetApproval } from "@/lib/untResetBot";
 
 import { buildDescription } from "@/lib/ticketDescription";
 import { STATUS_META } from "@/lib/status";
@@ -589,7 +589,7 @@ export async function POST(request: NextRequest) {
     // БТ/ДТ) тут не вызывался. А кураторы шлют учеников пачкой, сообщение за
     // сообщением: без этого вызова карточка приходила только по первому.
     if (recent.usedForIssueId) {
-      await requestUntResetApproval({ issueId: recent.usedForIssueId, chatId,
+      scheduleUntResetApproval({ issueId: recent.usedForIssueId, chatId,
         messageId: message.message_id, incomingText: contextualText });
     }
 
@@ -650,7 +650,7 @@ export async function POST(request: NextRequest) {
       });
       await requestParentAccessApproval({ issueId: activeIssue.id, chatId,
         messageId: message.message_id, incomingText: contextualText });
-      await requestUntResetApproval({ issueId: activeIssue.id, chatId,
+      scheduleUntResetApproval({ issueId: activeIssue.id, chatId,
         messageId: message.message_id, incomingText: contextualText });
       return NextResponse.json({ ok: true });
     }

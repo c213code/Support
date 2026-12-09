@@ -49,37 +49,34 @@ function isContact(value: string): boolean {
 // Для каждого найденного результата отдельно читаем его статус (/report
 // этого не отдаёт — только score) — без этого нельзя решить, можно ли
 // обнулять конкретную строку.
+// Читаем статусы параллельно (не больше 6 за раз): по одному запросу на
+// строку, а при поиске по фамилии строк бывает десяток — по одному это
+// минута ожидания при медленной платформе. Порядок строк сохраняется.
 async function withStatuses(matches: UntResultMatch[]): Promise<UntSearchRow[]> {
-  const results: UntSearchRow[] = [];
-  for (const m of matches) {
-    try {
-      const status = await getUntResultStatus(m.resultId);
-      results.push({
-        resultId: m.resultId,
-        fullName: m.fullName,
-        combination: m.combination,
-        score: m.score,
-        status: status.status,
-        finishTime: status.finishTime,
-        studentEmail: status.studentEmail,
-      });
-    } catch (err) {
-      // Статус одной строки не прочитался — остальные строки всё равно
-      // показываем. Пустой status ниже по цепочке трактуется как "нельзя
-      // обнулять" (безопасный дефолт), а не как "тест завершён".
-      console.warn(`[platform] статус результата ${m.resultId} не прочитан: ${String(err)}`);
-      results.push({
-        resultId: m.resultId,
-        fullName: m.fullName,
-        combination: m.combination,
-        score: m.score,
-        status: "",
-        finishTime: null,
-        studentEmail: null,
-      });
+  const results: UntSearchRow[] = new Array(matches.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < matches.length) {
+      const index = next++;
+      results[index] = await statusRow(matches[index]);
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(6, matches.length) }, worker));
   return results;
+}
+
+async function statusRow(m: UntResultMatch): Promise<UntSearchRow> {
+  const base = { resultId: m.resultId, fullName: m.fullName, combination: m.combination, score: m.score };
+  try {
+    const status = await getUntResultStatus(m.resultId);
+    return { ...base, status: status.status, finishTime: status.finishTime, studentEmail: status.studentEmail };
+  } catch (err) {
+    // Статус одной строки не прочитался — остальные строки всё равно
+    // показываем. Пустой status ниже по цепочке трактуется как "нельзя
+    // обнулять" (безопасный дефолт), а не как "тест завершён".
+    console.warn(`[platform] статус результата ${m.resultId} не прочитан: ${String(err)}`);
+    return { ...base, status: "", finishTime: null, studentEmail: null };
+  }
 }
 
 // Ищем результаты ученика по тесту; если по почте/телефону пусто — запасной

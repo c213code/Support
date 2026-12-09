@@ -5,6 +5,7 @@ import {
   extractUntResetStudents,
   requestUntResetApproval,
   handleUntResetCallback,
+  untResetDeps,
 } from "../src/lib/untResetBot";
 
 test("разбор сообщения: карточка только при слове БТ/ДТ и данных ученика", () => {
@@ -51,6 +52,12 @@ function harness() {
     results: new Map<string, { untId: string; fullName: string; email: string; score: number; status: string; finishTime: string | null }>(),
     counter: 100,
     accounts: [] as Array<{ id: string; roles: string[]; username: string; firstname: string; lastname: string }>,
+    // Тест, запросы к которому «висят» (платформа не отвечает) — как AbortError на проде.
+    brokenUnt: "",
+    platformCalls: 0,
+    statusChanges: [] as Row[],
+    // Сколько ещё карточек по этому тикету не нажато (кроме текущей).
+    otherPending: 0,
   };
   const now = Date.now();
   const iso = (ms: number) => new Date(ms).toISOString().slice(0, 19);
@@ -92,6 +99,13 @@ function harness() {
     state.rows.delete(String((args.where as Row).id)); return {};
   });
   stub(prisma.untResultReset, "create", async (args) => { state.audit.push(args.data as Row); return args.data; });
+  stub(prisma.telegramMessage, "findFirst", async () => ({ usedForIssueId: "fixture-issue" }));
+  stub(prisma.pendingUntReset, "count", async () => state.otherPending);
+  const realChange = untResetDeps.changeIssueStatus;
+  untResetDeps.changeIssueStatus = (async (params: Row) => {
+    state.statusChanges.push(params); return { ok: true };
+  }) as unknown as typeof untResetDeps.changeIssueStatus;
+  restores.push(() => { untResetDeps.changeIssueStatus = realChange; });
 
   globalThis.fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -102,6 +116,10 @@ function harness() {
       return Response.json({ ok: true, result: { message_id: ++state.counter } });
     }
     if (url.hostname !== "platform.example.test") throw Error(`Unexpected network request: ${url}`);
+    state.platformCalls++;
+    if (state.brokenUnt && url.pathname.includes(`/v1/unts/${state.brokenUnt}`)) {
+      throw new DOMException("This operation was aborted", "AbortError");
+    }
     if (url.pathname === "/v1/auth/signin") return Response.json({ token: "fixture-token" });
     if (url.pathname === "/v1/unts") return Response.json(tests);
     // Ученик на платформе — нужен запасному поиску по фамилии.
@@ -279,5 +297,56 @@ test("по почте пусто, платформа ищет по фамили�
     add("r-5", "Сарсен Назифа");
     assert.equal(await h.ask(text), false);
     assert.equal(h.cards().length, 0);
+  } finally { h.cleanup(); }
+});
+
+test("платформа не ответила по одному тесту → карточка по другому тесту всё равно приходит", async () => {
+  const h = harness();
+  try {
+    h.state.results.set("res-1", { untId: "unt-smart", fullName: "Асанов Али", email: "ali@example.test",
+      score: 87, status: "FINISHED", finishTime: "2026-11-17T14:20:00" });
+    h.state.brokenUnt = "unt-junior";
+    assert.equal(await h.ask("БТ қайта ашып беріңізші ali@example.test"), true);
+    assert.equal(h.cards().length, 1, "сбой JUNIOR-теста не обрывает поиск по SMART");
+  } finally { h.cleanup(); }
+});
+
+test("после удаления тикет закрывается с заметкой — бот потом не спрашивает «решён ли»", async () => {
+  const h = harness();
+  try {
+    h.state.results.set("res-1", { untId: "unt-smart", fullName: "Асанов Али", email: "ali@example.test",
+      score: 87, status: "FINISHED", finishTime: "2026-11-17T14:20:00" });
+    await h.ask("БТ қайта ашып беріңізші ali@example.test");
+    const row = [...h.state.rows.values()][0];
+
+    h.state.otherPending = 1;
+    await h.press(row, "del");
+    assert.equal(h.state.statusChanges.length, 0, "по тикету ещё есть не нажатая карточка — не закрываем");
+
+    row.status = "PENDING"; h.state.results.set("res-1", { untId: "unt-smart", fullName: "Асанов Али",
+      email: "ali@example.test", score: 87, status: "FINISHED", finishTime: "2026-11-17T14:20:00" });
+    h.state.otherPending = 0;
+    await h.press(row, "del");
+    assert.equal(h.state.statusChanges.length, 1);
+    const change = h.state.statusChanges[0];
+    assert.equal(change.issueId, "fixture-issue");
+    assert.equal(change.status, "RESOLVED");
+    assert.equal(change.actor, "Ерош");
+    assert.match(String(change.note), /^Ерош шешті, .*нәтижесі өшірілді/);
+  } finally { h.cleanup(); }
+});
+
+test("сообщение без новых данных ученика («рахмет») поиск на платформе не запускает", async () => {
+  const h = harness();
+  try {
+    h.state.results.set("res-1", { untId: "unt-smart", fullName: "Асанов Али", email: "ali@example.test",
+      score: 87, status: "FINISHED", finishTime: "2026-11-17T14:20:00" });
+    await h.ask("БТ қайта ашып беріңізші ali@example.test");
+    const calls = h.state.platformCalls;
+    // Тикет тот же, в склейке по-прежнему «БТ … ali@…», но новое сообщение — только «рахмет».
+    const again = await requestUntResetApproval({ issueId: "fixture-issue", chatId: "-100123", messageId: 51,
+      incomingText: "рахмет" });
+    assert.equal(again, false);
+    assert.equal(h.state.platformCalls, calls, "к платформе не ходили");
   } finally { h.cleanup(); }
 });

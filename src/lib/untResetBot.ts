@@ -11,7 +11,9 @@
 // кнопки тем самым агентом, которому пришла карточка, и через ту же
 // resetUntResult, что и сайт (перепроверка FINISHED прямо перед DELETE).
 import { randomUUID } from "node:crypto";
+import { after } from "next/server";
 import { prisma } from "./prisma";
+import { changeIssueStatus } from "./issueStatus";
 import { pickRecipient } from "./dailyReview";
 import { todayDateString } from "./date";
 import { agentTelegramEntries, isAgentTelegramId, telegramIdToAgent } from "./agentTelegram";
@@ -28,6 +30,45 @@ import {
 } from "./telegram";
 
 const PREFIX = "unt_reset:";
+
+// Внешние вызовы, которые тест подменяет (смена статуса пишет в базу и в
+// Telegram — в модульном тесте этого не нужно).
+export const untResetDeps = { changeIssueStatus };
+
+// Сколько запросов к платформе за раз. Раньше поиск шёл строго по одному:
+// тесты × продукты × почты/телефоны × статус каждой строки, по 10 с таймаута
+// на запрос, — и при медленной платформе приём сообщения в вебхуке упирался
+// в 300 с (09.12.2026: «Task timed out after 300 seconds» по три раза за
+// 15 минут). Telegram тогда присылает сообщение повторно, и всё, что бот
+// делает по нему — карточка сброса, «Похоже, этот тикет решён?», — приходит
+// с опозданием на минуты.
+const SEARCH_CONCURRENCY = 6;
+
+async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i]);
+      }
+    })
+  );
+  return out;
+}
+
+// Есть ли данные ученика в самом новом сообщении. Склейка тикета читает и
+// прошлые сообщения («БТ өшіріп беріңізші», потом почта), но искать на
+// платформе заново по каждому «рахмет» или «тексеріп көріңізші» незачем: это
+// тот же поиск по тем же ученикам, только ещё раз долгий.
+function mentionedIn(student: BatchStudent, text: string): boolean {
+  const lower = text.toLowerCase();
+  const digits = text.replace(/\D/g, "");
+  if (student.emails.some((e) => lower.includes(e.toLowerCase()))) return true;
+  if (student.phones.some((p) => digits.includes(p.replace(/\D/g, "").slice(-10)))) return true;
+  return Boolean(student.name) && normalizeBatchName(text).includes(normalizeBatchName(student.name));
+}
 // Больше карточек за одно сообщение — это уже пачка, для неё на сайте есть
 // режим «Список из текста» со сверкой каждой записи.
 const MAX_CARDS = 10;
@@ -137,7 +178,11 @@ export async function requestUntResetApproval(params: {
       orderBy: { receivedAt: "desc" }, take: 10, select: { text: true },
     });
     const text = [...new Set([params.incomingText, ...sources.map((m) => m.text)])].filter(Boolean).join("\n");
-    const students = extractUntResetStudents(text);
+    // Новое сообщение с самой просьбой («БТ өшіріп беріңізші» после почты) —
+    // ищем всех учеников тикета; иначе — только тех, кто есть в новом.
+    const students = extractUntResetStudents(text).filter(
+      (student) => mentionsUntTest(params.incomingText) || mentionedIn(student, params.incomingText)
+    );
     if (!students.length || !(await isUntResetBotEnabled())) return false;
 
     const now = Date.now();
@@ -145,21 +190,34 @@ export async function requestUntResetApproval(params: {
     if (!tests.length) return false;
 
     // Тариф ученика отдельно не выясняем: у SMART и JUNIOR разные тесты, и
-    // результат ученика найдётся только в тесте его тарифа.
+    // результат ученика найдётся только в тесте его тарифа. Тесты и продукты
+    // — параллельно; один не ответивший тест не обрывает поиск по остальным
+    // (раньше любой AbortError ронял весь поиск, и карточка не приходила).
+    const products = await mapLimit(tests, SEARCH_CONCURRENCY, async (test) => {
+      try {
+        return (await getUntProducts(test.id)).map((product) => ({ test, product }));
+      } catch (err) {
+        console.warn(`[unt-reset-bot] продукты теста ${test.id} не прочитаны: ${String(err)}`);
+        return [];
+      }
+    });
+    const jobs = products.flat().flatMap(({ test, product }) => students.map((student) => ({ test, product, student })));
+    const hits = await mapLimit(jobs, SEARCH_CONCURRENCY, async ({ test, product, student }) => {
+      try {
+        return await findInTest(test, product, student);
+      } catch (err) {
+        console.warn(`[unt-reset-bot] поиск в тесте ${test.id} (${product}) не удался: ${String(err)}`);
+        return [];
+      }
+    });
     const found = new Map<string, Found>();
-    for (const test of tests) {
-      for (const product of await getUntProducts(test.id)) {
-        for (const student of students) {
-          for (const hit of await findInTest(test, product, student)) {
-            // Только завершённые: удалить попытку в процессе — потерять
-            // прогресс ученика (то же правило, что на сайте).
-            if (hit.row.status !== "FINISHED" || !hit.row.finishTime) continue;
-            const before = found.get(hit.row.resultId);
-            if (!before || (before.matchedBy === "name" && hit.matchedBy === "contact")) {
-              found.set(hit.row.resultId, hit);
-            }
-          }
-        }
+    for (const hit of hits.flat()) {
+      // Только завершённые: удалить попытку в процессе — потерять прогресс
+      // ученика (то же правило, что на сайте).
+      if (hit.row.status !== "FINISHED" || !hit.row.finishTime) continue;
+      const before = found.get(hit.row.resultId);
+      if (!before || (before.matchedBy === "name" && hit.matchedBy === "contact")) {
+        found.set(hit.row.resultId, hit);
       }
     }
     if (!found.size || found.size > MAX_CARDS) return false;
@@ -213,6 +271,54 @@ export async function requestUntResetApproval(params: {
     console.warn(`[unt-reset-bot] Не удалось подготовить предложение сброса: ${String(err)}`);
     return false;
   }
+}
+
+// Поиск ученика — после ответа Telegram (after из next/server), а не внутри
+// приёма сообщения: он ходит на платформу десятками запросов, и пока он идёт,
+// Telegram ждёт ответа на это сообщение. Не дождался — присылает его снова,
+// и обработка всего остального (статус по реплике агента, «тикет решён?»)
+// опаздывает. Результат вызывающим не нужен — карточка уходит сама.
+export function scheduleUntResetApproval(params: {
+  issueId: string; chatId: string; messageId: number; incomingText: string;
+}): void {
+  try {
+    after(() => requestUntResetApproval(params).then(() => undefined));
+  } catch {
+    // Вне HTTP-запроса (скрипт, тест) after недоступен — просто в фоне.
+    void requestUntResetApproval(params);
+  }
+}
+
+// Результат удалён — тикет закрываем сами. Раньше он оставался «в работе»:
+// агент потом писал куратору «өшірілді», и бот через минуты спрашивал в
+// личке «Похоже, этот тикет решён — отметить?» про давно сделанное. Если по
+// тикету есть ещё не нажатые карточки (пачка учеников) — ждём последнюю.
+async function resolveIssueAfterReset(row: { id: string; untName: string; sourceChatId: string; sourceMessageId: number }, actor: string | null): Promise<string | null> {
+  const source = await prisma.telegramMessage.findFirst({
+    where: { chatId: row.sourceChatId, messageId: row.sourceMessageId },
+    select: { usedForIssueId: true },
+  });
+  const issueId = source?.usedForIssueId;
+  if (!issueId) return null;
+  const issueMessages = await prisma.telegramMessage.findMany({
+    where: { usedForIssueId: issueId, chatId: row.sourceChatId },
+    select: { messageId: true },
+  });
+  const others = await prisma.pendingUntReset.count({
+    where: {
+      id: { not: row.id },
+      status: { in: ["PENDING", "PROCESSING"] },
+      sourceChatId: row.sourceChatId,
+      sourceMessageId: { in: [row.sourceMessageId, ...issueMessages.map((m) => m.messageId).filter((m): m is number => typeof m === "number")] },
+    },
+  });
+  if (others > 0) return null;
+  const kind = row.untName.match(/(?<![\p{L}\p{N}])(БТ|ДТ)(?![\p{L}\p{N}])/iu)?.[1]?.toUpperCase() ?? "Тест";
+  const note = `${actor ? `${actor} шешті, ` : ""}${kind} нәтижесі өшірілді`;
+  // source "app": в группе ещё не знают, что результат удалён — сообщит
+  // обычная реакция на смену статуса (по рубильнику автоответов).
+  const result = await untResetDeps.changeIssueStatus({ issueId, status: "RESOLVED", actor, source: "app", note });
+  return result.ok ? note : null;
 }
 
 export async function handleUntResetCallback(query: TelegramCallbackQuery): Promise<boolean> {
@@ -273,7 +379,15 @@ export async function handleUntResetCallback(query: TelegramCallbackQuery): Prom
     }
   }
   await prisma.pendingUntReset.update({ where: { id }, data: { status } });
+  let closed: string | null = null;
+  if (status === "DONE") {
+    closed = await resolveIssueAfterReset(row, telegramIdToAgent(query.from.id)).catch((err: unknown) => {
+      console.warn(`[unt-reset-bot] тикет после сброса не закрыт: ${String(err)}`);
+      return null;
+    });
+  }
   await editMessageText(message.chat.id, message.message_id,
-    `${outcome}\n${title}\n${buildMessageLink(Number(row.sourceChatId), row.sourceMessageId)}`);
+    `${outcome}\n${title}\n${buildMessageLink(Number(row.sourceChatId), row.sourceMessageId)}` +
+      (closed ? `\n\nТикет закрыт: «${closed}»` : ""));
   return true;
 }
